@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <title>避難ナビWebアプリ（IMU補正付き）</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css"/>
+  <style>
+    #map { height: 100vh; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+  <script>
+    // ===========================
+    // 1. ルート定義
+    // ===========================
+    const routeData = {
+      "route": [
+        {"lat": 35.6928686214706, "lng": 140.05092734731093}, //８の字スタート
+        {"lat": 35.69328955344651,"lng": 140.05101539774282}, //39号館1
+        {"lat": 35.693373902258884, "lng": 140.0503153279108},//サークル塔
+        {"lat": 35.69387350619013,"lng": 140.05040043566842}, //ゴミ捨て場前
+        {"lat": 35.69383095808019, "lng": 140.05111052238033}, //広場
+        {"lat": 35.69328955344651,"lng": 140.05101539774282}, //39号館1
+        {"lat": 35.693373902258884, "lng": 140.0503153279108},//サークル塔
+        {"lat": 35.692897522526174, "lng": 140.05023398802192},//環境研前
+        {"lat": 35.6928686214706, "lng": 140.05092734731093}, //８の字スタート
+      ]
+    };
+
+    // ===========================
+    // 2. 簡易2Dカルマンフィルタ
+    // ===========================
+    class KalmanFilter2D {
+      constructor(R=0.00001, Q=0.0001) {
+        this.R = R;
+        this.Q = Q;
+        this.x = null;
+        this.P = [[1,0],[0,1]];
+      }
+
+      update(measurement) {
+        if (!this.x) {
+          this.x = measurement;
+          return this.x;
+        }
+        let x_pred = this.x;
+        let P_pred = this.P.map(row => row.map(v => v + this.Q));
+        let K = [
+          [P_pred[0][0]/(P_pred[0][0]+this.R), 0],
+          [0, P_pred[1][1]/(P_pred[1][1]+this.R)]
+        ];
+        this.x = [
+          x_pred[0] + K[0][0]*(measurement[0]-x_pred[0]),
+          x_pred[1] + K[1][1]*(measurement[1]-x_pred[1])
+        ];
+        this.P = [
+          [(1-K[0][0])*P_pred[0][0], 0],
+          [0, (1-K[1][1])*P_pred[1][1]]
+        ];
+        return this.x;
+      }
+    }
+
+    // ===========================
+    // 3. マップマッチング
+    // ===========================
+    function mapMatching(pos, route) {
+      let minDist = Infinity;
+      let nearest = route[0];
+      route.forEach(p => {
+        const d = haversine(pos[0], pos[1], p.lat, p.lng);
+        if (d < minDist) {
+          minDist = d;
+          nearest = p;
+        }
+      });
+      return [nearest.lat, nearest.lng];
+    }
+
+    function haversine(lat1, lon1, lat2, lon2){
+      const R = 6371000;
+      const φ1 = lat1*Math.PI/180;
+      const φ2 = lat2*Math.PI/180;
+      const Δφ = (lat2-lat1)*Math.PI/180;
+      const Δλ = (lon2-lon1)*Math.PI/180;
+      const a = Math.sin(Δφ/2)**2 + Math.cos(φ1)*Math.cos(φ2)*Math.sin(Δλ/2)**2;
+      const c = 2*Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+      return R*c;
+    }
+
+    // ===========================
+    // 4. 地図初期化
+    // ===========================
+    const map = L.map('map').setView([35.6895, 139.6917], 18);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+    const routeLine = L.polyline(routeData.route.map(p=>[p.lat,p.lng]), {color:'red', weight:5}).addTo(map);
+    let userMarker = L.circleMarker([0,0], {radius:6, color:'blue'}).addTo(map);
+    const kalmanFilter = new KalmanFilter2D();
+
+    // ===========================
+    // 5. 自位置とIMU変数
+    // ===========================
+    let heading = 0; // 方位角（度）
+    let velocity = 0; // 簡易速度(m/s)
+    let lastTime = null;
+    let filteredPos = null;
+
+    // IMU（加速度）による移動補正
+    window.addEventListener("devicemotion", function(event){
+      if(!filteredPos) return;
+      let acc = event.accelerationIncludingGravity;
+      let dt = 0.1; // 仮の時間間隔
+      if(lastTime) dt = (event.timeStamp - lastTime)/1000;
+      lastTime = event.timeStamp;
+
+      // 移動量の簡易計算（加速度→速度→位置）
+      velocity += acc.y * dt; // y軸方向を前進と仮定
+      let delta = velocity * dt / 111111; // 緯度換算
+      // 方位に応じて補正
+      let rad = heading * Math.PI/180;
+      filteredPos[0] += delta * Math.cos(rad); // 緯度
+      filteredPos[1] += delta * Math.sin(rad); // 経度
+    }, true);
+
+    // デバイス方位
+    window.addEventListener("deviceorientation", function(event){
+      if(event.alpha !== null){
+        heading = event.alpha; // 0-360度
+      }
+    }, true);
+
+    // ===========================
+    // 6. GPS取得と更新
+    // ===========================
+    if (navigator.geolocation) {
+      navigator.geolocation.watchPosition(position => {
+        let gpsLat = position.coords.latitude;
+        let gpsLng = position.coords.longitude;
+
+        // GPS＋IMUをカルマンフィルタで補正
+        filteredPos = kalmanFilter.update([gpsLat, gpsLng]);
+
+        // ルート上にマップマッチング
+        let snappedPos = mapMatching(filteredPos, routeData.route);
+
+        // マーカー更新
+        userMarker.setLatLng(snappedPos);
+        map.setView(snappedPos);
+
+      }, err => {
+        console.error("GPS取得エラー:", err);
+      }, { enableHighAccuracy: true, maximumAge: 0, timeout: 5000 });
+    } else {
+      alert("このブラウザでは位置情報が取得できません。");
+    }
+
+  </script>
+</body>
+</html>
